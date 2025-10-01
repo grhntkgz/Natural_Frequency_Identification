@@ -1,0 +1,883 @@
+import pandas as pd
+import numpy as np
+import os
+from scipy.signal import csd, detrend
+from scipy.linalg import eigh
+import matplotlib.pyplot as plt
+from sklearn.preprocessing import MinMaxScaler, RobustScaler
+from sklearn.cluster import DBSCAN, KMeans
+from gudhi import RipsComplex
+from tensorflow.keras.layers import Input, Dense, Lambda, Dropout
+from tensorflow.keras.models import Model
+from minisom import MiniSom
+from collections import Counter
+import pywt
+from sklearn.metrics import davies_bouldin_score
+import tensorflow as tf
+from tensorflow.keras.models import Sequential
+from tensorflow.keras.layers import LSTM, Dense, Bidirectional
+from sklearn.preprocessing import StandardScaler
+import random
+import warnings
+from sklearn.manifold import TSNE
+from sklearn.decomposition import PCA
+import umap
+from sklearn.metrics import pairwise_distances
+from scipy.stats import gaussian_kde
+
+# Parametreler
+fs = 100  # Örnekleme frekansı (100 Hz)
+nperseg = 1024  # Welch yöntemi için segment uzunluğu
+overlap_ratio = 0.5
+freq_range = (3, 35)  # Doğal frekans aralığı
+data_folder = 'veriler/'  # Veri dizini
+
+SOM_CONFIG = {
+    'grid_x': 15,  # SOM x grid boyutu
+    'grid_y': 15,  # SOM y grid boyutu
+    'sigma': 0.3,  # SOM komşuluk fonksiyonu genişliği
+    'learning_rate': 0.1,  # SOM öğrenme hızı
+    'num_iteration': 3000  # SOM eğitim iterasyonu sayısı
+}
+
+# Grafiklerin kaydedileceği klasörü tanımlayın
+graph_folder = "grafikler_som"
+os.makedirs(graph_folder, exist_ok=True)  # Klasör yoksa oluşturulur
+
+
+# VAE Tanımı
+class VAE(tf.keras.Model):
+    def __init__(self, input_dim, latent_dim, beta=1.0):
+        super(VAE, self).__init__()
+        self.beta = beta
+
+        # Encoder
+        self.encoder_input = Input(shape=(input_dim,))
+        h = Dense(128, activation='relu')(self.encoder_input)
+        self.z_mean = Dense(latent_dim, name="z_mean")(h)
+        self.z_log_var = Dense(latent_dim, name="z_log_var")(h)
+
+        def sampling(args):
+            z_mean, z_log_var = args
+            epsilon = tf.random.normal(shape=(tf.shape(z_mean)[0], latent_dim))
+            return z_mean + tf.exp(0.5 * z_log_var) * epsilon
+
+        self.z = Lambda(sampling, name="z_sampling")([self.z_mean, self.z_log_var])
+        self.encoder = Model(self.encoder_input, [self.z_mean, self.z_log_var, self.z], name="encoder")
+
+        # Decoder
+        self.decoder_input = Input(shape=(latent_dim,))
+        h_dec = Dense(128, activation='relu')(self.decoder_input)
+        self.decoder_output = Dense(input_dim, activation='sigmoid')(h_dec)
+        self.decoder = Model(self.decoder_input, self.decoder_output, name="decoder")
+
+    def call(self, inputs):
+        z_mean, z_log_var, z = self.encoder(inputs)
+        reconstructed = self.decoder(z)
+        kl_loss = -0.5 * tf.reduce_sum(1 + z_log_var - tf.square(z_mean) - tf.exp(z_log_var), axis=1)
+        reconstruction_loss = tf.reduce_mean(tf.keras.losses.mean_squared_error(inputs, reconstructed))
+        total_loss = reconstruction_loss + self.beta * tf.reduce_mean(kl_loss)
+        self.add_loss(total_loss)
+        return reconstructed
+
+
+# LSTM için veri hazırlama fonksiyonu
+def create_sequences(X, y, seq_length):
+    Xs, ys = [], []
+    for i in range(len(X) - seq_length):
+        Xs.append(X[i: i + seq_length])
+        ys.append(y[i + seq_length])
+    return np.array(Xs), np.array(ys)
+
+
+# Modeli oluştur ve eğit
+def train_lstm_model(data, seq_length=20, epochs=3, batch_size=32):
+    body_data = data.iloc[:, :12].values  # Gövde verisi
+    bedrock_data = data.iloc[:, 12:15].values  # Anakaya verisi
+
+    # Veriyi standardize et
+    scaler_x = StandardScaler()
+    scaler_y = StandardScaler()
+    X_scaled = scaler_x.fit_transform(bedrock_data)
+    y_scaled = scaler_y.fit_transform(body_data)
+
+    # LSTM için sıralı veriyi oluştur
+    X_seq, y_seq = create_sequences(X_scaled, y_scaled, seq_length)
+
+    # Modeli oluştur
+    model = Sequential([
+        Bidirectional(LSTM(32, return_sequences=True, input_shape=(seq_length, X_seq.shape[2]))),
+        Dropout(0.2),
+        Bidirectional(LSTM(16, return_sequences=False)),
+        Dense(12)  # Gövdenin 12 kanalını tahmin etmek için
+    ])
+
+    model.compile(optimizer='adam', loss='mse')
+    model.fit(X_seq, y_seq, epochs=epochs, batch_size=batch_size, validation_split=0.1)
+
+    return model, scaler_x, scaler_y
+
+
+# Tahmin yap ve anakaya bileşenlerini çıkar
+def remove_bedrock_vibrations(model, data, scaler_x, scaler_y, seq_length=20):
+    body_data = data.iloc[:, :12].values
+    bedrock_data = data.iloc[:, 12:15].values
+
+    X_scaled = scaler_x.transform(bedrock_data)
+    X_seq = np.array([X_scaled[i: i + seq_length] for i in range(len(X_scaled) - seq_length)])
+
+    predicted_bedrock_effect = model.predict(X_seq)
+
+    # İlk seq_length pencereyi kaybetmemek için sıfır yerine orijinal veri ekleniyor
+    predicted_bedrock_effect = np.vstack([body_data[:seq_length, :], predicted_bedrock_effect])
+
+    predicted_bedrock_effect = scaler_y.inverse_transform(predicted_bedrock_effect)
+
+    filtered_body_data = body_data - predicted_bedrock_effect  # Anakaya bileşenlerini çıkar
+    return pd.DataFrame(filtered_body_data, columns=data.columns[:12])
+
+
+# Modeli eğit veya eğitilmiş modeli kullanarak anakaya etkisini çıkar
+def model_and_remove_bedrock(data, model=None, scaler_x=None, scaler_y=None, seq_length=20):
+    if model is None:
+        print("Yeni model eğitiliyor...")
+        model, scaler_x, scaler_y = train_lstm_model(data, seq_length=seq_length)
+    else:
+        print("Mevcut model kullanılıyor...")
+        if scaler_x is None or scaler_y is None:
+            raise ValueError("Eğitilmiş modelle birlikte scaler_x ve scaler_y de sağlanmalıdır!")
+
+    # Anakaya titreşimini temizle
+    data_cleaned = remove_bedrock_vibrations(model, data, scaler_x, scaler_y, seq_length=seq_length)
+
+    return data_cleaned, model, scaler_x, scaler_y
+
+
+# PSD Matris Hesaplama
+def calculate_psd_matrix(data, fs, nperseg, overlap_ratio=0.5):
+    noverlap = int(nperseg * overlap_ratio)
+    n_channels = data.shape[1]
+    psd_matrix = np.zeros((n_channels, n_channels, nperseg // 2 + 1))
+
+    for i in range(n_channels):
+        for j in range(n_channels):
+            f, Pxy = csd(data.iloc[:, i], data.iloc[:, j], fs=fs, nperseg=nperseg, noverlap=noverlap)
+            psd_matrix[i, j, :] = np.abs(Pxy)
+
+    return f, psd_matrix
+
+
+def wavelet_denoising(data, wavelet='bior2.2', level=2, mode='hard'):
+    if len(data) < 10:  # Küçük veriler için wavelet işlemini atla
+        print("Warning: Data too short for wavelet decomposition. Skipping...")
+        return data
+
+    data_length = len(data)
+    # Wavelet dönüşümüne uygun maksimum seviyeyi hesapla
+    max_level = pywt.dwt_max_level(data_length, wavelet)
+    # Seviye sınırlarını belirle
+    level = max(1, min(level, max_level))  # Level'i uygun aralıkta tut
+
+    # Wavelet ayrıştırması
+    coeffs = pywt.wavedec(data, wavelet=wavelet, level=level, mode='symmetric')
+
+    # Gürültü eşiği hesaplama
+    sigma = np.median(np.abs(coeffs[-1])) / 0.6745
+    uthresh = sigma * np.sqrt(2 * np.log(len(data)))
+
+    # Eşikleme
+    denoised_coeffs = [pywt.threshold(c, value=uthresh, mode=mode) for c in coeffs]
+
+    # Yeniden yapılandırma
+    return pywt.waverec(denoised_coeffs, wavelet=wavelet, mode='symmetric')
+
+
+def calculate_logarithmic_decrement(psd_slice, frequencies, peak_index=None, num_cycles=3):
+    """
+    Logaritmik dekrement hesaplama fonksiyonu
+    """
+    if peak_index is None or peak_index >= len(psd_slice):
+        peak_index = np.argmax(psd_slice)  # En büyük genlikli frekansı bul
+
+    if peak_index >= len(psd_slice):
+        print(f"Hata: peak_index={peak_index}, psd_slice boyutu={len(psd_slice)}. Hesaplama atlanıyor.")
+        return None
+
+    # Peak frekansta genliği al
+    A1 = psd_slice[peak_index]
+
+    # Num_cycles kadar periyot ileri giderek genliği bul (varsa)
+    target_freq = frequencies[peak_index] * num_cycles  # İleriye bakılacak frekans
+
+    next_peak_index = np.where(frequencies >= target_freq)[0]
+    if len(next_peak_index) == 0 or next_peak_index[0] >= len(psd_slice):
+        return None  # Eğer uygun frekans aralığı yoksa hesaplama yapma
+
+    A_N = psd_slice[next_peak_index[0]]  # İleri periyottaki genlik
+
+    if A_N <= 0 or A1 <= 0:
+        return None  # Geçersiz genlik değerleri
+
+    # Logaritmik dekrement hesapla
+    delta = (1 / num_cycles) * np.log(A1 / A_N)
+    return delta
+
+
+def calculate_damping_ratio(psd_slice, frequencies, peak_index=None, target_energy_ratio=0.50):
+    """
+    Logaritmik dekrement kullanarak sönüm oranı hesaplama
+    """
+
+    # Wavelet denoising uygula
+    psd_slice = wavelet_denoising(psd_slice)
+
+    if peak_index is None or peak_index >= len(psd_slice):
+        peak_index = np.argmax(psd_slice)
+
+    if peak_index >= len(psd_slice):
+        print(f"Hata: peak_index={peak_index}, psd_slice boyutu={len(psd_slice)}. Hesaplama atlanıyor.")
+        return None
+
+    # Logaritmik dekrement hesapla
+    log_decrement = calculate_logarithmic_decrement(psd_slice, frequencies, peak_index)
+    if log_decrement is None:
+        return None
+
+    # Logaritmik dekrementten sönüm oranı hesapla
+    damping_ratio = log_decrement / (2 * np.pi)
+    return damping_ratio
+
+
+def estimate_missing_damping_ratios(natural_frequencies, damping_ratios, min_damping_threshold=0.01,
+                                    max_damping_threshold=0.09):
+    """
+    Eksik (`None`) olan sönüm oranlarını ve çok küçük veya çok büyük olanları tahmin et.
+    - Eğer sönüm oranı `None` ise veya `min_damping_threshold`'dan küçükse tahmin edilir.
+    - Eğer sönüm oranı `max_damping_threshold`'dan büyükse tahmin edilir.
+    """
+
+    # 🔹 Geçerli indeksleri (sönüm oranı `None` OLMAYAN ve min-max sınırları içinde olanları) belirle
+    valid_indices = [i for i, ratio in enumerate(damping_ratios)
+                     if ratio is not None and min_damping_threshold <= ratio <= max_damping_threshold and i < len(
+            natural_frequencies)]
+
+    # 🔹 Eksik veya küçük-büyük indeksleri belirle (tahmin edilecekler)
+    missing_indices = [i for i, ratio in enumerate(damping_ratios)
+                       if (ratio is None or ratio < min_damping_threshold or ratio > max_damping_threshold)
+                       and i < len(natural_frequencies)]
+
+    if not valid_indices:  # Eğer hiç geçerli indeks yoksa
+        print("Geçerli bir sönüm oranı yok, tahmin yapılamıyor.")
+        return damping_ratios  # Mevcut listeyi olduğu gibi döndür
+
+    # 🔹 Eksik, küçük ve büyük değerleri tahmin et
+    for idx in missing_indices:
+        if idx < len(natural_frequencies):
+            freq = natural_frequencies[idx]
+
+            # Mesafeleri hesapla ve ağırlıkları belirle
+            distances = np.array([abs(freq - natural_frequencies[i]) for i in valid_indices])
+            weights = 1 / (distances + 1e-6)  # Mesafeye göre ağırlık ver
+
+            # Ağırlıklı ortalama ile yeni sönüm oranını hesapla
+            weighted_sum = sum(weights[j] * damping_ratios[valid_indices[j]] for j in range(len(valid_indices)))
+            total_weight = sum(weights)
+
+            # 📌 Yeni sönüm oranı hesaplanır, min ve max eşikleri içinde olacak şekilde sınırlandırılır
+            estimated_ratio = weighted_sum / total_weight
+            damping_ratios[idx] = np.clip(estimated_ratio, min_damping_threshold, max_damping_threshold)
+
+    return damping_ratios
+
+
+# EFDD Modal Analizi
+def efdd_modal_analysis(psd_matrix, freq_range, frequencies):
+    natural_frequencies = []
+    mode_shapes = []
+    freq_mask = (frequencies >= freq_range[0]) & (frequencies <= freq_range[1])
+    psd_matrix_filtered = psd_matrix[:, :, freq_mask]
+
+    for i in range(psd_matrix_filtered.shape[2]):
+        psd_slice = psd_matrix_filtered[:, :, i]
+        eigvals, eigvecs = eigh(psd_slice)
+        max_mode_shape = eigvecs[:, np.argmax(eigvals)]
+        natural_frequencies.append(frequencies[freq_mask][i])
+        mode_shapes.append(max_mode_shape)
+
+    return np.array(natural_frequencies), np.array(mode_shapes)
+
+
+# Kalıcı Homoloji Özellikleri Hesaplama
+def compute_persistent_homology_features(mode_shape):
+    mode_shape_reshaped = mode_shape.reshape(-1, 1)
+    rips_complex = RipsComplex(points=mode_shape_reshaped, max_edge_length=2.0)
+    simplex_tree = rips_complex.create_simplex_tree(max_dimension=2)
+    persistence = simplex_tree.persistence()
+
+    lifetimes = [death - birth for interval in persistence for birth, death in [interval[1]] if death != float('inf')]
+    lifetimes = sorted(lifetimes, reverse=True)[:500]
+    while len(lifetimes) < 500:
+        lifetimes.append(0)
+
+    return np.array(lifetimes)
+
+
+# Özellikleri Normalize Etme
+def normalize_features(features):
+    scaler = RobustScaler()
+    return scaler.fit_transform(features)
+
+
+# Mesafe Eşiği ile Benzersiz Doğal Frekansları Belirleme
+def find_unique_frequencies_with_distance(nat_freqs, mode_shapes, latent_representations, sensitivity=1.2):
+    distances = pairwise_distances(latent_representations, metric="euclidean")
+    upper_triangle = distances[np.triu_indices(len(latent_representations), k=1)]
+
+    kde = gaussian_kde(upper_triangle)
+    x_vals = np.linspace(upper_triangle.min(), upper_triangle.max(), 1000)
+    density = kde(x_vals)
+
+    # En yoğun mesafeyi bul
+    base_threshold = x_vals[np.argmax(density)]
+
+    # Hassasiyetle çarpılarak eşik ayarlanır
+    distance_threshold = base_threshold * sensitivity
+
+    unique_indices = []
+    seen = []
+
+    for i, features in enumerate(latent_representations):
+        if all(np.linalg.norm(features - other) > distance_threshold for other in seen):
+            seen.append(features)
+            unique_indices.append(i)
+
+    unique_freqs = nat_freqs[unique_indices]
+    unique_modes = mode_shapes[unique_indices]
+
+    return unique_freqs, unique_modes, distance_threshold
+
+
+def find_representative_and_unseen_frequencies_with_kmeans(nat_freqs, latent_representations, psd_matrix,
+                                                           clustering_labels, k=3):
+    unique_frequencies = []
+
+    # 1. Unseen (Görülmemiş) Frekansları Ekle
+    unseen_indices = np.where(clustering_labels == -1)[0]
+    unseen_indices = unseen_indices[unseen_indices < len(nat_freqs)]  # Güvenlik filtresi
+    unique_frequencies.extend(nat_freqs[unseen_indices])
+
+    # 2. Seen Frekanslar Üzerinde K-Means ile Gruplama
+    seen_indices = np.where(clustering_labels != -1)[0]
+    seen_indices = seen_indices[seen_indices < len(nat_freqs)]  # Güvenlik filtresi
+    if len(seen_indices) > 0:
+        seen_latent_representations = latent_representations[seen_indices]
+        kmeans = KMeans(n_clusters=k, n_init=10)
+        kmeans_labels = kmeans.fit_predict(seen_latent_representations)
+
+        for group in range(k):
+            group_indices = seen_indices[np.where(kmeans_labels == group)[0]]
+            group_indices = group_indices[group_indices < len(nat_freqs)]  # Güvenlik filtresi
+            if len(group_indices) == 0:
+                continue
+
+            group_psd = psd_matrix[np.ix_(group_indices, group_indices, np.arange(psd_matrix.shape[2]))]
+            group_energy = group_psd.max(axis=(1, 2))
+            max_energy_index = group_indices[np.argmax(group_energy)]
+            unique_frequencies.append(nat_freqs[max_energy_index])
+
+    return np.array(unique_frequencies)
+
+
+# En büyük grupları analiz et
+def analyze_top_som_groups(som, modes, frequencies, damping_ratios, top_n=4, max_damping_threshold=0.09,
+                           min_damping_threshold=0.01):
+    winners = [som.winner(mode) for mode in modes]
+    group_counts = Counter(winners)
+    most_common_groups = group_counts.most_common(top_n)
+
+    top_group_info = []
+    for group, count in most_common_groups:
+        group_indices = [i for i, winner in enumerate(winners) if winner == group and i < len(frequencies)]
+        if not group_indices:
+            continue
+
+        group_indices = [i for i in group_indices if i < len(damping_ratios)]
+        group_damping_ratios = [damping_ratios[i] for i in group_indices if damping_ratios[i] is not None]
+        group_frequencies = [frequencies[i] for i in group_indices]
+
+        if not group_damping_ratios or not group_frequencies:
+            continue  # Eğer boşsa bu grubu atla
+        group_psd_energies = [np.sum(psd_matrix[:, :, i]) for i in group_indices]
+
+        if group_psd_energies and len(group_psd_energies) == len(group_frequencies):
+            max_energy_index = np.argmax(group_psd_energies)
+            max_energy_damping_ratio = group_damping_ratios[max_energy_index]
+            max_energy_frequency = group_frequencies[max_energy_index]
+        else:
+            max_energy_damping_ratio = None
+            max_energy_frequency = None
+
+        if max_energy_damping_ratio is not None and (max_energy_damping_ratio > max_damping_threshold or
+                                                     max_energy_damping_ratio < min_damping_threshold):
+            max_energy_damping_ratio = None  # Büyük veya küçük sönümler atılmasın, tahmine bırak
+
+        # 1️⃣ **Min Damping Frequency Hesaplaması**
+        valid_damping_pairs = [(f, d) for f, d in zip(group_frequencies, group_damping_ratios) if d is not None]
+
+        if valid_damping_pairs:  # Eğer geçerli damping oranları varsa
+            valid_damping_pairs.sort(key=lambda x: x[1])  # Damping oranına göre sırala
+            min_damping_frequency = valid_damping_pairs[0][0]  # En düşük damping oranına sahip frekans
+        else:
+            min_damping_frequency = None  # Eğer hiç damping oranı yoksa None döndür
+
+        # 2️⃣ **Most Frequent Frequency Hesaplaması**
+        most_common_freqs = Counter(group_frequencies).most_common()
+        if most_common_freqs:
+            most_frequent_frequency = most_common_freqs[0][0]  # En sık görülen frekansı seç
+        else:
+            most_frequent_frequency = None
+
+        top_group_info.append({
+            'group': group,
+            'frequency_count': count,
+            'mean_frequency': np.mean(group_frequencies) if group_frequencies else None,
+            'max_energy_frequency': max_energy_frequency,
+            'max_energy_damping_ratio': max_energy_damping_ratio,
+            'min_damping_frequency': min_damping_frequency,
+            'most_frequent_frequency': most_frequent_frequency,
+            'frequencies': group_frequencies,
+            'damping_ratios': group_damping_ratios
+        })
+    return top_group_info
+
+
+# SOM sonuçlarını görselleştir
+def visualize_top_som_groups_with_avg_energy(som, modes, freqs, damping_ratios, energies, top_group_info,
+                                             som_x, som_y, title, db_index):
+    plt.figure(figsize=(10, 10))
+    plt.title(f"{title}\nDavies-Bouldin Index: {db_index:.4f}")
+    plt.grid()
+
+    for x in range(som_x):
+        for y in range(som_y):
+            plt.scatter(x, y, s=30, c='lightgray', alpha=0.5)
+
+    for i, mode in enumerate(modes):
+        winner = som.winner(mode)
+        plt.scatter(winner[0], winner[1], alpha=0.5, c='blue', s=20)
+
+    colors = ['red', 'green', 'orange', 'purple']
+    for idx, group_info in enumerate(top_group_info):
+        group = group_info['group']
+        frequency_count = group_info['frequency_count']
+        mean_frequency = group_info['mean_frequency'] if group_info['mean_frequency'] is not None else 0
+        max_energy_frequency = group_info['max_energy_frequency'] if group_info[
+                                                                         'max_energy_frequency'] is not None else 0
+        max_energy_damping_ratio = group_info['max_energy_damping_ratio'] if group_info[
+                                                                                 'max_energy_damping_ratio'] is not None else 0
+        min_damping_frequency = group_info['min_damping_frequency'] if group_info[
+                                                                           'min_damping_frequency'] is not None else 0
+        most_frequent_frequency = group_info['most_frequent_frequency'] if group_info[
+                                                                               'most_frequent_frequency'] is not None else 0
+
+        group_energies = [energies[np.where(freqs == freq)[0][0]] for freq in group_info['frequencies'] if
+                          freq in freqs]
+        scaler = MinMaxScaler()
+        group_energies = scaler.fit_transform(np.array(group_energies).reshape(-1, 1)).flatten()
+
+        mean_energy = np.mean(group_energies) if len(group_energies) > 0 else 0
+        if mean_energy == 0:
+            continue  # Ortalama enerji sıfır olan gruplar gösterilmesin
+
+        plt.scatter(
+            group[0], group[1],
+            s=50 + frequency_count * 50,
+            color=colors[idx],
+            label=f"Group {idx + 1}:\nMean Freq: {mean_frequency:.6f} Hz"
+                  f"\nMax Energy Freq: {max_energy_frequency:.6f} Hz "
+                  f"\nMax Energy Damping: {max_energy_damping_ratio:.4f} "
+                  f"\nMin Damping Freq: {min_damping_frequency:.6f} Hz "
+                  f"\nMost Frequent Freq: {most_frequent_frequency:.6f} Hz "
+                  f"\nMean Energy (normalized): {mean_energy:.4f}"
+        )
+
+    if plt.gca().get_legend_handles_labels()[0]:
+        plt.legend(loc='best', fontsize=8)
+
+
+def calculate_davies_bouldin_index(som, latent_representations):
+    # SOM kazanan hücrelerini al
+    winners = [som.winner(latent_representation) for latent_representation in latent_representations]
+    # Kazanan hücreleri tek bir etikete dönüştür
+    labels = [winner[0] * som._weights.shape[1] + winner[1] for winner in winners]
+
+    # Eğer tek bir küme varsa DB index hesaplanamaz
+    if len(set(labels)) > 1:
+        db_index = davies_bouldin_score(latent_representations, labels)
+        return db_index
+    else:
+        print("Tek bir küme bulundu, Davies-Bouldin index hesaplanamaz.")
+        return None
+
+
+def normalize_vibration_vector(vibration_vector, method='zscore'):
+    if method == 'max':
+        # Maksimum değere göre normalize et
+        max_val = np.max(np.abs(vibration_vector))
+        if max_val == 0:  # Maksimum değer sıfırsa orijinal vektörü döndür
+            return vibration_vector
+        return vibration_vector / max_val
+
+    elif method == 'l2':
+        # L2 normuna göre normalize et
+        l2_norm = np.linalg.norm(vibration_vector)
+        if l2_norm == 0:  # Norm sıfırsa orijinal vektörü döndür
+            return vibration_vector
+        return vibration_vector / l2_norm
+
+    elif method == 'zscore':
+        # Z-skor normalizasyonu
+        mean = np.mean(vibration_vector)
+        std = np.std(vibration_vector)
+        if std == 0:  # Standart sapma sıfırsa orijinal vektörü döndür
+            return vibration_vector
+        return (vibration_vector - mean) / std
+
+    else:
+        raise ValueError(f"Desteklenmeyen normalizasyon yöntemi: {method}")
+
+
+# Titreşim vektörlerini çizen fonksiyon
+def show_vibration_vectors(top_group_info, channels, title_prefix):
+    for group_info in top_group_info:
+        max_energy_frequency = group_info['max_energy_frequency']
+        min_damping_frequency = group_info['min_damping_frequency']
+        most_frequent_frequency = group_info['most_frequent_frequency']
+
+        if max_energy_frequency is None and min_damping_frequency is None and most_frequent_frequency is None:
+            continue  # Eğer her üç frekans da yoksa, bu grubu atla
+
+        # max_energy_frequency için titreşim vektörünü çiz
+        if max_energy_frequency is not None:
+            freq_index_max = np.where(frequencies == max_energy_frequency)[0]
+            if len(freq_index_max) > 0:
+                freq_index_max = freq_index_max[0]
+                vibration_vector_max = psd_matrix[channels, :, freq_index_max].diagonal()
+                vibration_vector_max = normalize_vibration_vector(vibration_vector_max)
+                plt.figure(figsize=(8, 6))
+                plt.bar(np.arange(len(channels)), vibration_vector_max, width=0.4, color='b',
+                        label=f"Max Energy ({max_energy_frequency:.2f} Hz)")
+                plt.xticks(np.arange(len(channels)), [f"Ch {ch}" for ch in channels])
+                plt.title(f"{title_prefix} - Max Energy - Group {group_info['group']}")
+                plt.xlabel("Channels")
+                plt.ylabel("Vibration Vector Magnitude")
+                plt.legend()
+                plt.grid()
+                vib_save_path = os.path.join(graph_folder, f"vibration_vectors_iteration_max_energy_frequency_iteration"
+                                                           f"{iteration + 1}_{group_info['group']}.png")
+                plt.savefig(vib_save_path)
+
+
+        # min_damping_frequency için titreşim vektörünü çiz
+        if min_damping_frequency is not None:
+            freq_index_min = np.where(frequencies == min_damping_frequency)[0]
+            if len(freq_index_min) > 0:
+                freq_index_min = freq_index_min[0]
+                vibration_vector_min = psd_matrix[channels, :, freq_index_min].diagonal()
+                vibration_vector_min = normalize_vibration_vector(vibration_vector_min)
+                plt.figure(figsize=(8, 6))
+                plt.bar(np.arange(len(channels)), vibration_vector_min, width=0.4, color='r',
+                        label=f"Min Damping ({min_damping_frequency:.2f} Hz)")
+                plt.xticks(np.arange(len(channels)), [f"Ch {ch}" for ch in channels])
+                plt.title(f"{title_prefix} - Min Damping - Group {group_info['group']}")
+                plt.xlabel("Channels")
+                plt.ylabel("Vibration Vector Magnitude")
+                plt.legend()
+                plt.grid()
+                vib_save_path = os.path.join(graph_folder, f"vibration_vectors_iteration_min_damping_frequency_iteration"
+                                                           f"{iteration + 1}_{group_info['group']}.png")
+                plt.savefig(vib_save_path)
+
+        # most_frequent_frequency için titreşim vektörünü çiz
+        if most_frequent_frequency is not None:
+            freq_index_most = np.where(frequencies == most_frequent_frequency)[0]
+            if len(freq_index_most) > 0:
+                freq_index_most = freq_index_most[0]
+                vibration_vector_most = psd_matrix[channels, :, freq_index_most].diagonal()
+                vibration_vector_most = normalize_vibration_vector(vibration_vector_most)
+                plt.figure(figsize=(8, 6))
+                plt.bar(np.arange(len(channels)), vibration_vector_most, width=0.4, color='g',
+                        label=f"Most Frequent ({most_frequent_frequency:.2f} Hz)")
+                plt.xticks(np.arange(len(channels)), [f"Ch {ch}" for ch in channels])
+                plt.title(f"{title_prefix} - Most Frequent - Group {group_info['group']}")
+                plt.xlabel("Channels")
+                plt.ylabel("Vibration Vector Magnitude")
+                plt.legend()
+                plt.grid()
+                vib_save_path = os.path.join(graph_folder, f"vibration_vectors_iteration_most_frequent_frequency_iteration"
+                                                           f"{iteration + 1}_{group_info['group']}.png")
+                plt.savefig(vib_save_path)
+
+
+def get_signed_sorted_indices(mode_shapes_direction):
+    """
+    Modal şekillerin pozitif ve negatif yönlerini dikkate alarak sıralama indekslerini döndürür.
+    - Pozitif değerler büyükten küçüğe
+    - Negatif değerler küçükten büyüğe sıralanır
+    """
+    sorted_indices = []
+
+    for row in mode_shapes_direction:
+        pos_indices = np.where(row >= 0)[0]  # Pozitif olan indeksler
+        neg_indices = np.where(row < 0)[0]  # Negatif olan indeksler
+
+        pos_sorted = pos_indices[np.argsort(row[pos_indices])[::-1]]  # Pozitifleri büyükten küçüğe sırala
+        neg_sorted = neg_indices[np.argsort(row[neg_indices])]  # Negatifleri küçükten büyüğe sırala
+
+        sorted_indices.append(np.concatenate((pos_sorted, neg_sorted)))  # Birleştir
+
+    return np.array(sorted_indices)
+
+
+def select_random_files(data_folder, num_files=3):
+    """ Rastgele 3 dosya seçme fonksiyonu """
+    files = [os.path.join(data_folder, f) for f in os.listdir(data_folder) if f.endswith('.xlsx')]
+    return random.sample(files, min(num_files, len(files)))
+
+# Ana İşlem Döngüsü
+# X, Y ve Z yönlerini analiz etme
+x_channels = [0, 3, 6, 9]
+y_channels = [1, 4, 7, 10]
+z_channels = [2, 5, 8, 11]
+
+all_modes = {'X': [], 'Y': [], 'Z': []}
+all_freqs = {'X': [], 'Y': [], 'Z': []}
+
+num_iterations = 100  # Kaç iterasyon çalıştırılacağını belirleyin
+warning_count = 0  # Ardışık uyarı sayacı
+
+# İlk başta rastgele 3 dosya seç
+selected_files = select_random_files(data_folder)
+
+
+def visualize_latent_space(latent_representations, method='pca', title='Latent Space Visualization'):
+    if method == 'tsne':
+        reducer = TSNE(n_components=2, random_state=42, perplexity=30)
+        latent_2d = reducer.fit_transform(latent_representations)
+        method_name = 't-SNE'
+    elif method == 'pca':
+        reducer = PCA(n_components=2)
+        latent_2d = reducer.fit_transform(latent_representations)
+        method_name = 'PCA'
+    elif method == 'umap':
+        reducer = umap.UMAP(n_neighbors=15, min_dist=0.1, random_state=42)
+        latent_2d = reducer.fit_transform(latent_representations)
+        method_name = 'UMAP'
+    else:
+        raise ValueError("Invalid method. Choose 'tsne', 'pca', or 'umap'.")
+
+    plt.figure(figsize=(8, 6))
+    plt.scatter(latent_2d[:, 0], latent_2d[:, 1], alpha=0.6, c='navy', edgecolors='w', s=50)
+    plt.title(f"{title} ({method_name})")
+    plt.xlabel(f"{method_name} Dimension 1")
+    plt.ylabel(f"{method_name} Dimension 2")
+    plt.grid(True)
+    plt.tight_layout()
+
+    plt.savefig(os.path.join(graph_folder, f"{title.replace(' ', '_').lower()}_{method_name.lower()}.png"))
+
+
+def visualize_u_matrix(som, title="U-Matrix - SOM Öklidyen Uzaklık Haritası"):
+    """SOM için U-Matrix (Unified Distance Matrix) görselleştirme."""
+    umatrix = som.distance_map()
+
+    plt.figure(figsize=(8, 8))
+    plt.imshow(umatrix, cmap='bone', interpolation='nearest')
+    plt.colorbar(label="Öklidyen Mesafe")
+    plt.title(title)
+    plt.grid(False)
+
+    # Kaydetme işlemi
+    umatrix_save_path = os.path.join(graph_folder, f"u_matrix_{title.replace(' ', '_').lower()}.png")
+    plt.savefig(umatrix_save_path)
+
+
+def visualize_winner_mapping(som, data, iteration=1, save_path="grafikler_som"):
+    winner_map = np.zeros((som._weights.shape[0], som._weights.shape[1]))
+    winners = np.array([som.winner(sample) for sample in data])
+
+    for x, y in winners:
+        winner_map[x, y] += 1
+
+    plt.figure(figsize=(8, 6))
+    plt.imshow(winner_map, cmap='coolwarm', interpolation='nearest')
+    plt.colorbar(label="Veri Yoğunluğu")
+    plt.title(f"Iteration {iteration} - SOM Winner Mapping")
+
+    # Kaydet
+    plt.savefig(f"{save_path}/winner_mapping_iteration{iteration}.png")
+
+
+def reset_and_select_new_files():
+    """
+    Yeni dosya seçme işlemini gerçekleştirir ve uyarı sayacını sıfırlar.
+    """
+    global selected_files, warning_count  # Seçili dosyalar ve sayaç global değişkenler
+    print("Ardışık iki hata alındı, yeni 3 dosya seçiliyor...")
+    selected_files = select_random_files(data_folder)
+    warning_count = 0  # Sayaç sıfırlanıyor
+    return selected_files  # Yeni dosya listesini döndür
+
+
+for iteration in range(num_iterations):
+    print(f"\n\n================= {iteration + 1}. İterasyon Başlıyor =================")
+
+    # Eğer 2 kez hata alındıysa, yeni dosya seç
+    if warning_count >= 1:
+        reset_and_select_new_files()
+        continue
+
+    print(f"Seçilen dosyalar ({iteration + 1}. iterasyon):")
+    for file in selected_files:
+        print(f" - {file}")
+
+    unique_freqs_x, latent_representations_x, channel_orders_x = [], [], []
+
+    for file in selected_files:
+        file_name = os.path.basename(file).split('.')[0]
+        print(f"\n{file} işleniyor...")
+
+        try:
+            data = pd.read_excel(file)
+            data_cleaned, lstm_model, scaler_x, scaler_y = model_and_remove_bedrock(data)
+            frequencies, psd_matrix = calculate_psd_matrix(pd.DataFrame(data_cleaned), fs=fs, nperseg=nperseg,
+                                                           overlap_ratio=overlap_ratio)
+            nat_freqs, mode_shapes = efdd_modal_analysis(psd_matrix, freq_range, frequencies)
+
+            mode_shapes_direction = mode_shapes[:, x_channels]
+            nat_freqs_direction = nat_freqs
+
+            damping_ratios = [
+                calculate_damping_ratio(psd_matrix[:, :, i].diagonal(), frequencies, i, target_energy_ratio=0.50)
+                for i in range(len(frequencies))
+            ]
+            damping_ratios = estimate_missing_damping_ratios(nat_freqs_direction, damping_ratios)
+
+            homology_features = np.array([compute_persistent_homology_features(mode) for mode in mode_shapes_direction])
+            normalized_homology_features = normalize_features(homology_features)
+
+            input_dim = normalized_homology_features.shape[1]
+            latent_dim = 50
+            vae = VAE(input_dim=input_dim, latent_dim=latent_dim, beta=1.0)
+            vae.compile(optimizer='adam')
+            vae.fit(normalized_homology_features, normalized_homology_features, epochs=10, batch_size=16)
+
+            latent_representations = vae.encoder(normalized_homology_features)[2].numpy()
+            channel_order = get_signed_sorted_indices(mode_shapes_direction)
+
+            unique_freqs, unique_modes, distance_threshold = find_unique_frequencies_with_distance(
+                nat_freqs_direction, mode_shapes_direction, latent_representations
+            )
+
+            dbscan = DBSCAN(eps=0.5, min_samples=12)
+            labels = dbscan.fit_predict(latent_representations)
+
+            representative_and_unseen_frequencies = find_representative_and_unseen_frequencies_with_kmeans(
+                nat_freqs=unique_freqs,
+                latent_representations=latent_representations,
+                psd_matrix=psd_matrix,
+                clustering_labels=labels,
+                k=5
+            )
+
+            unique_freqs_x.append(representative_and_unseen_frequencies)
+            latent_representations_x.append(latent_representations)
+            channel_orders_x.append(channel_order)
+
+        except Exception as e:
+            warning_count += 1
+            print(f"Hata oluştu: {e}\nYeni dosya seçilecek...")
+
+            if warning_count >= 1:
+                reset_and_select_new_files()
+            continue  # Yeni seçilen dosyalarla işlemi tekrar başlat
+
+    scaler = RobustScaler()
+    unique_freqs_x = np.concatenate(unique_freqs_x, axis=0)
+    print(unique_freqs_x)
+    latent_representations_x = scaler.fit_transform(np.concatenate(latent_representations_x, axis=0))
+
+    # Görselleştirme ekleniyor:
+    visualize_latent_space(
+        latent_representations_x,
+        title=f"Iteration {iteration + 1} pca Latent Representations (X-direction)"
+    )
+
+    channel_orders_x_combined = scaler.fit_transform(np.vstack(channel_orders_x))
+    combined_features_x = np.hstack((latent_representations_x, channel_orders_x_combined))
+
+    som_x = MiniSom(x=SOM_CONFIG['grid_x'], y=SOM_CONFIG['grid_y'], input_len=combined_features_x.shape[1],
+                    sigma=SOM_CONFIG['sigma'], learning_rate=SOM_CONFIG['learning_rate'])
+
+    som_x.random_weights_init(combined_features_x)
+    som_x.train_random(combined_features_x, num_iteration=SOM_CONFIG['num_iteration'])
+    visualize_u_matrix(som_x, title=f"Iteration {iteration + 1} - U-Matrix")
+    visualize_winner_mapping(som_x, combined_features_x, iteration=iteration + 1)
+    top_group_info_x = analyze_top_som_groups(som_x, combined_features_x, unique_freqs_x, damping_ratios)
+    x_davies_bouldin_index = calculate_davies_bouldin_index(som_x, combined_features_x)
+
+    print(f"{iteration + 1}. iterasyon için Davies-Bouldin Index: {x_davies_bouldin_index:.4f}")
+
+    som_save_path = os.path.join(graph_folder, f"som_iteration{iteration + 1}.png")
+
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter("always")  # Tüm uyarıları yakala
+
+        plt.figure()
+        visualize_top_som_groups_with_avg_energy(
+            som=som_x,
+            modes=combined_features_x,
+            freqs=unique_freqs_x,
+            damping_ratios=damping_ratios,
+            energies=[np.sum(psd_matrix[:, :, i]) for i in range(psd_matrix.shape[2])],
+            top_group_info=top_group_info_x,
+            som_x=SOM_CONFIG['grid_x'],
+            som_y=SOM_CONFIG['grid_y'],
+            title=f"{iteration + 1}. Iterasyon - X Yönü için SOM - Gruplar ve Ortalama Enerjiler",
+            db_index=x_davies_bouldin_index
+        )
+
+        try:
+            plt.savefig(som_save_path)
+            plt.close()
+
+            # Uyarıları kontrol et ve kaç tane olduğunu belirle
+            warning_types = [warning.category for warning in w]
+            num_warnings = len(warning_types)  # Yeni değişken
+
+            print(f"Alınan uyarılar: {warning_types}")
+
+            # Eğer üst üste 2 veya daha fazla uyarı aldıysak yeni dosya seç
+            if num_warnings >= 1:
+                print("Ardışık iki veya daha fazla uyarı alındı, yeni 3 dosya seçiliyor...")
+                selected_files = select_random_files(data_folder)
+                warning_count = 0  # Sayaç sıfırlanıyor
+            else:
+                warning_count += num_warnings  # Eğer tek uyarı geldiyse, sayacı artırmaya devam et
+
+        except Exception as e:
+            warning_count += 1
+            print(f"SOM görselleştirme sırasında hata oluştu: {e}\nYeni dosya seçilecek...")
+
+            # Eğer ardışık iki hata aldıysak yeni dosya seç
+            if warning_count >= 1:
+                reset_and_select_new_files()
+                continue
+
+    show_vibration_vectors(top_group_info_x, x_channels, f"X Direction - Iteration {iteration + 1}")
+    print(f"{iteration + 1}. iterasyon tamamlandı. Grafikler kaydedildi.")
+
+    if iteration + 1 >= num_iterations:
+        print("\nTüm iterasyonlar tamamlandı. Kod sonlandırılıyor...")
+        break
+
